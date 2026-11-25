@@ -152,7 +152,14 @@ def validate_csv(csv_path: Path) -> np.ndarray:
     return np.asarray(data, dtype=np.float32)
 
 
-def recognize(csv_path: Path, model: RandomForestClassifier) -> dict[str, Any]:
+def recognize(
+    csv_path: Path,
+    model: RandomForestClassifier,
+    threshold: float = THRESHOLD,
+) -> dict[str, Any]:
+    if not np.isfinite(threshold) or not 0 <= threshold <= 1:
+        raise RecognitionError("Recognition threshold must be a finite value between 0 and 1.")
+
     data = validate_csv(Path(csv_path))
     features = extract_dataset_statistics(data[np.newaxis, :, :])
     if features.shape != (1, FEATURE_COUNT):
@@ -171,14 +178,14 @@ def recognize(csv_path: Path, model: RandomForestClassifier) -> dict[str, Any]:
     ranked = sorted(probability_by_class.items(), key=lambda item: item[1], reverse=True)
     predicted_identity = str(predicted[0])
     confidence = float(probability_by_class[predicted_identity])
-    accepted = confidence >= THRESHOLD
+    accepted = confidence >= threshold
 
     result = {
         "csv_file": Path(csv_path).name,
         "csv_path": str(Path(csv_path).resolve()),
         "predicted_identity": predicted_identity,
         "confidence": confidence,
-        "threshold": THRESHOLD,
+        "threshold": float(threshold),
         "acceptance": "Accept" if accepted else "Reject",
         "probabilities": ranked,
     }

@@ -35,7 +35,7 @@ from sequence_statistics_contact_gate_benchmark_live import (
 )
 
 
-ALL_CLASSES = USERS + (NO_CONTACT_USER,)
+ALL_CLASSES = USERS
 RF_RESULTS_PATH = OUTPUT_DIR / (
     "sequence_statistics_all_classes_benchmark_rf_live.jsonl"
 )
@@ -66,6 +66,17 @@ def load_data() -> tuple[np.ndarray, np.ndarray]:
     if X.ndim != 3 or X.shape[1:] != (50, 16):
         raise ValueError(
             f"Expected X with shape (samples, 50, 16), got {X.shape}"
+        )
+    background_mask = labels == NO_CONTACT_USER
+    print(f"Excluded background samples: {int(np.sum(background_mask))}")
+    enrolled_mask = ~background_mask
+    X = X[enrolled_mask]
+    labels = labels[enrolled_mask]
+    unexpected_labels = set(labels.tolist()) - set(ALL_CLASSES)
+    if unexpected_labels:
+        raise ValueError(
+            f"Unexpected enrolled labels after excluding background: "
+            f"{sorted(unexpected_labels)}"
         )
     return X, labels
 
@@ -99,20 +110,22 @@ def prepare_repeat_split(
 
 def _classification_metrics(
     confusion: np.ndarray,
+    class_names: tuple[str, ...] | None = None,
 ) -> dict[str, dict[str, float | int]]:
+    class_names = ALL_CLASSES if class_names is None else class_names
     true_positive = np.diag(confusion).astype(np.int64)
     support = np.sum(confusion, axis=1).astype(np.int64)
     predicted = np.sum(confusion, axis=0).astype(np.int64)
     precision = np.divide(
-        true_positive, predicted, out=np.zeros(len(ALL_CLASSES)), where=predicted != 0
+        true_positive, predicted, out=np.zeros(len(class_names)), where=predicted != 0
     )
     recall = np.divide(
-        true_positive, support, out=np.zeros(len(ALL_CLASSES)), where=support != 0
+        true_positive, support, out=np.zeros(len(class_names)), where=support != 0
     )
     f1 = np.divide(
         2.0 * precision * recall,
         precision + recall,
-        out=np.zeros(len(ALL_CLASSES)),
+        out=np.zeros(len(class_names)),
         where=(precision + recall) != 0,
     )
     return {
@@ -123,7 +136,7 @@ def _classification_metrics(
             "test_samples": int(support[index]),
             "correct_samples": int(true_positive[index]),
         }
-        for index, class_name in enumerate(ALL_CLASSES)
+        for index, class_name in enumerate(class_names)
     }
 
 
@@ -174,8 +187,6 @@ def evaluate_random_forest(
 
     correct = int(np.trace(confusion))
     total = int(confusion.sum())
-    background_index = class_to_index[NO_CONTACT_USER]
-    background_total = int(confusion[background_index].sum())
     result = {
         "registration_count": "dynamic",
         "registration_counts": {
@@ -196,11 +207,7 @@ def evaluate_random_forest(
         "overall_accuracy": float(correct / total) if total else None,
         "correct_samples": correct,
         "total_samples": total,
-        "background_accuracy": (
-            float(confusion[background_index, background_index] / background_total)
-            if background_total
-            else None
-        ),
+        "background_accuracy": None,
         "confusion_matrix": confusion.tolist(),
         "per_class_metrics": _classification_metrics(confusion),
     }
@@ -233,7 +240,11 @@ def _save_heatmap(matrix: np.ndarray, title: str, path: Path, normalized: bool) 
     plt.close(fig)
 
 
-def save_artifacts(rows: list[dict], samples: list[dict[str, object]]) -> dict:
+def save_artifacts(
+    rows: list[dict],
+    samples: list[dict[str, object]],
+    experiment_label: str = "Random Forest",
+) -> dict:
     selected = sorted(rows, key=lambda row: row["repeat"])
     matrices = np.asarray([row["confusion_matrix"] for row in selected], dtype=np.int64)
     aggregate = np.sum(matrices, axis=0)
@@ -293,8 +304,18 @@ def save_artifacts(rows: list[dict], samples: list[dict[str, object]]) -> dict:
             writer = csv.writer(file)
             writer.writerow(["true\\pred", *ALL_CLASSES])
             writer.writerows([name, *row.tolist()] for name, row in zip(ALL_CLASSES, matrix))
-    _save_heatmap(aggregate, "Random Forest Aggregate Confusion Matrix", paths["aggregate_png"], False)
-    _save_heatmap(aggregate, "Random Forest Row-Normalized Confusion Matrix", paths["normalized_png"], True)
+    _save_heatmap(
+        aggregate,
+        f"{experiment_label} Aggregate Confusion Matrix",
+        paths["aggregate_png"],
+        False,
+    )
+    _save_heatmap(
+        aggregate,
+        f"{experiment_label} Row-Normalized Confusion Matrix",
+        paths["normalized_png"],
+        True,
+    )
 
     macro_precision = float(np.mean([value["precision"] for value in metrics.values()]))
     macro_recall = float(np.mean([value["recall"] for value in metrics.values()]))
@@ -311,7 +332,7 @@ def save_artifacts(rows: list[dict], samples: list[dict[str, object]]) -> dict:
         "aggregate_confusion_matrix": aggregate.tolist(),
     }
     with paths["report"].open("w", encoding="utf-8") as file:
-        file.write("Random Forest benchmark\n")
+        file.write(f"{experiment_label} benchmark\n")
         file.write(f"RF parameters: {selected[0]['rf_parameters']}\n")
         file.write(f"Repeats: {len(selected)}\n")
         for key in ("repeat_accuracy_mean", "repeat_accuracy_std", "aggregate_accuracy",
@@ -337,8 +358,10 @@ def _original_summary() -> dict | None:
     rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines() if line]
     matrices = np.asarray([row["confusion_matrix"] for row in rows], dtype=np.int64)
     aggregate = np.sum(matrices, axis=0)
-    metrics = _classification_metrics(aggregate)
+    original_classes = tuple(rows[0].get("class_order", ALL_CLASSES))
+    metrics = _classification_metrics(aggregate, original_classes)
     return {
+        "class_order": list(original_classes),
         "repeat_accuracy_mean": float(np.mean([row["overall_accuracy"] for row in rows])),
         "repeat_accuracies": [row["overall_accuracy"] for row in rows],
         "macro_f1": float(np.mean([value["f1_score"] for value in metrics.values()])),
@@ -396,12 +419,17 @@ def main() -> None:
     with COMPARISON_REPORT_PATH.open("w", encoding="utf-8") as file:
         file.write("Random Forest benchmark comparison\n")
         file.write(
+            "Note: the historical live benchmark may include background; "
+            "its figures are not a like-for-like comparison with this "
+            "background-excluded experiment.\n"
+        )
+        file.write(
             f"RF summary: {json.dumps(rf_summary, ensure_ascii=False, default=str)}\n"
         )
         file.write(
             f"Original summary: {json.dumps(original, ensure_ascii=False, default=str)}\n"
         )
-        if original:
+        if original and set(original["class_order"]) == set(ALL_CLASSES):
             file.write("\nComparison (original -> RF):\n")
             for key in ("repeat_accuracy_mean", "macro_f1", "macro_recall"):
                 file.write(f"{key}: {original[key]:.8f} -> {rf_summary[key]:.8f}\n")
@@ -417,6 +445,12 @@ def main() -> None:
             file.write(f"RF per-class metrics: {rf_summary['per_class_metrics']}\n")
             file.write(f"Original confusion matrix: {original['aggregate_confusion_matrix']}\n")
             file.write(f"RF confusion matrix: {rf_summary['aggregate_confusion_matrix']}\n")
+        elif original:
+            file.write(
+                "\nNumerical comparison omitted because the historical "
+                "benchmark class set differs from this background-excluded "
+                "experiment.\n"
+            )
     print("\nRF summary:")
     print(f"  mean accuracy={rf_summary['repeat_accuracy_mean']:.6f}")
     print(f"  accuracy std={rf_summary['repeat_accuracy_std']:.6f}")

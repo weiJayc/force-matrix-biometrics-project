@@ -1,0 +1,11 @@
+Temporal Random Forest benchmark
+RF parameters: {'n_estimators': 100, 'random_state': 42, 'class_weight': None, 'n_jobs': -1}
+Repeats: 1
+repeat_accuracy_mean: 0.76875000
+repeat_accuracy_std: 0.00000000
+aggregate_accuracy: 0.76875000
+macro_precision: 0.75514004
+macro_recall: 0.76875000
+macro_f1: 0.75412733
+Per-class metrics: {'Amber': {'precision': 0.7377049180327869, 'recall': 0.75, 'f1_score': 0.743801652892562, 'test_samples': 60, 'correct_samples': 45}, 'Jay': {'precision': 0.6582278481012658, 'recall': 0.8666666666666667, 'f1_score': 0.7482014388489209, 'test_samples': 60, 'correct_samples': 52}, '666': {'precision': 0.8490566037735849, 'recall': 0.75, 'f1_score': 0.7964601769911505, 'test_samples': 60, 'correct_samples': 45}, 'Andy': {'precision': 0.84375, 'recall': 0.9, 'f1_score': 0.870967741935484, 'test_samples': 60, 'correct_samples': 54}, 'Apple': {'precision': 0.7142857142857143, 'recall': 0.75, 'f1_score': 0.7317073170731706, 'test_samples': 60, 'correct_samples': 45}, 'Joanna': {'precision': 0.7714285714285715, 'recall': 0.9, 'f1_score': 0.8307692307692307, 'test_samples': 60, 'correct_samples': 54}, 'Reyna': {'precision': 1.0, 'recall': 1.0, 'f1_score': 1.0, 'test_samples': 60, 'correct_samples': 60}, 'Tiffany': {'precision': 0.4666666666666667, 'recall': 0.23333333333333334, 'f1_score': 0.31111111111111117, 'test_samples': 60, 'correct_samples': 14}}
+Aggregate confusion matrix: [[45, 1, 0, 0, 4, 0, 0, 10], [0, 52, 0, 0, 0, 2, 0, 6], [3, 0, 45, 8, 4, 0, 0, 0], [2, 0, 0, 54, 4, 0, 0, 0], [9, 0, 3, 2, 45, 1, 0, 0], [1, 3, 2, 0, 0, 54, 0, 0], [0, 0, 0, 0, 0, 0, 60, 0], [1, 23, 3, 0, 6, 13, 0, 14]]

@@ -19,7 +19,7 @@ from force_matrix_biometrics.cnn import (
     _require_torch,
     build_confusion_matrix,
     build_dataset_bundle,
-    build_model,
+    build_model_from_metadata,
     print_confusion_matrix,
 )
 
@@ -86,6 +86,9 @@ def main() -> None:
         onset_config=onset_config,
         # The saved correction, not a refit, so new recordings cannot shift it.
         tail_correction=meta.get("tail_correction") if preprocess == "onset" else None,
+        validation_day=meta.get("validation_day"),
+        skip_practice=meta.get("skip_practice", 0),
+        skip_practice_from=meta.get("skip_practice_from", "start"),
     )
     if bundle.train_counts != meta["train_counts"] or bundle.validation_counts != meta["validation_counts"]:
         print("WARNING: rebuilt split counts differ from metadata; dataset changed since training?")
@@ -93,7 +96,7 @@ def main() -> None:
         print(f"  metadata train={meta['train_counts']} val={meta['validation_counts']}")
 
     device = torch.device("cpu")
-    model = build_model(len(labels))
+    model = build_model_from_metadata(meta)
     model.load_state_dict(torch.load(model_dir / "pressure_cnn.pt", map_location=device))
     model.eval()
 

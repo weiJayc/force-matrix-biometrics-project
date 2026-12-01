@@ -1,0 +1,136 @@
+{
+  "model_type": "Random Split",
+  "split_type": "Random Split",
+  "classes": [
+    "666",
+    "Amber",
+    "Andy",
+    "Apple",
+    "Jay",
+    "Joanna",
+    "Reyna",
+    "Tiffany"
+  ],
+  "users": [
+    "666",
+    "Amber",
+    "Andy",
+    "Apple",
+    "Jay",
+    "Joanna",
+    "Reyna",
+    "Tiffany"
+  ],
+  "label_mapping": {
+    "666": 0,
+    "Amber": 1,
+    "Andy": 2,
+    "Apple": 3,
+    "Jay": 4,
+    "Joanna": 5,
+    "Reyna": 6,
+    "Tiffany": 7
+  },
+  "feature_dimension": 67,
+  "feature_pipeline": "sequence_statistics_contact_gate_benchmark_live.extract_dataset_statistics",
+  "feature_configuration": {
+    "input_shape_per_csv": [
+      50,
+      16
+    ],
+    "output_dimension": 67,
+    "feature_order": "The existing extractor's fixed return order."
+  },
+  "preprocessing_configuration": {
+    "normalization": "none",
+    "input_dtype": "float32",
+    "sensor_columns": [
+      "value_0",
+      "value_1",
+      "value_2",
+      "value_3",
+      "value_4",
+      "value_5",
+      "value_6",
+      "value_7",
+      "value_8",
+      "value_9",
+      "value_10",
+      "value_11",
+      "value_12",
+      "value_13",
+      "value_14",
+      "value_15"
+    ]
+  },
+  "split_configuration": {
+    "method": "per-user shuffled train_test_split",
+    "training_ratio": 0.8,
+    "validation_ratio": 0.19999999999999996,
+    "random_seed": 42,
+    "repeat": 1
+  },
+  "random_forest_parameters": {
+    "n_estimators": 100,
+    "random_state": 42,
+    "class_weight": null,
+    "n_jobs": -1
+  },
+  "average_eer": 0.24398974867724868,
+  "threshold": 0.620281746031746,
+  "eer_method": "linear_interpolation",
+  "far_at_average_eer": 0.24398974867724885,
+  "frr_at_average_eer": 0.2439897486772485,
+  "threshold_source": "AI/authentication/eer_experiment_random_split_all_unknowns/all_unknowns_average_eer_summary.csv",
+  "threshold_curve_source": "AI/authentication/eer_experiment_random_split_all_unknowns/all_unknowns_average_eer_curve.csv",
+  "score_definition": "maximum class predict_proba probability",
+  "acceptance_rule": "accept when recognition_score >= threshold",
+  "threshold_calibration_note": "The saved operating point comes from averaged FAR/FRR curves of seven-class All Unknowns scenario models; its score semantics match maximum class probability, but calibration on this eight-class model has not been independently measured.",
+  "training_sample_count": 1920,
+  "validation_sample_count": 480,
+  "split_counts_by_user": {
+    "666": {
+      "total": 300,
+      "training": 240,
+      "validation": 60
+    },
+    "Amber": {
+      "total": 300,
+      "training": 240,
+      "validation": 60
+    },
+    "Andy": {
+      "total": 300,
+      "training": 240,
+      "validation": 60
+    },
+    "Apple": {
+      "total": 300,
+      "training": 240,
+      "validation": 60
+    },
+    "Jay": {
+      "total": 300,
+      "training": 240,
+      "validation": 60
+    },
+    "Joanna": {
+      "total": 300,
+      "training": 240,
+      "validation": 60
+    },
+    "Reyna": {
+      "total": 300,
+      "training": 240,
+      "validation": 60
+    },
+    "Tiffany": {
+      "total": 300,
+      "training": 240,
+      "validation": 60
+    }
+  },
+  "excluded_unparseable_timestamp_count": 0,
+  "validation_accuracy": 0.9291666666666667,
+  "fit_count": 1
+}

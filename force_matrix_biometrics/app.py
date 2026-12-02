@@ -20,12 +20,11 @@ from .profiles import HEATMAP_PROFILE
 from .recording import (
     RecordingResult,
     capture_and_save_recording,
-    capture_frames_by_count,
     discover_recording_csv_files,
     load_recording_csv,
 )
 from .serial_io import open_serial, packet_to_grid, read_one_packet
-from .verification import CNNVerifier, VerificationResult
+
 
 class PressureMatrixApp(tk.Tk):
     def __init__(self) -> None:
@@ -51,10 +50,7 @@ class PressureMatrixApp(tk.Tk):
         self.progress_var = tk.DoubleVar(value=0.0)
         self.frame_count_status_var = tk.StringVar(value="0 frames captured")
         self.preview_status_var = tk.StringVar(value="No saved recording selected.")
-        self.identity_var = tk.StringVar()
-        self.verification_status_var = tk.StringVar(value="正在載入 CNN 模型…")
 
-        self._verifier: CNNVerifier | None = None
         self._capture_in_progress = False
         self._closing = False
         self._heatmap_image: AxesImage | None = None
@@ -73,7 +69,6 @@ class PressureMatrixApp(tk.Tk):
         self._refresh_com_ports()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(0, self._start_live_preview)
-        self.after(0, self._load_verifier)
 
     def _build_layout(self) -> None:
         self.columnconfigure(0, weight=1)
@@ -111,30 +106,14 @@ class PressureMatrixApp(tk.Tk):
         progress_frame = ttk.Frame(self, padding=(16, 0, 16, 16))
         progress_frame.grid(row=1, column=0, sticky="nsew")
         progress_frame.columnconfigure(0, weight=1)
-        progress_frame.rowconfigure(4, weight=1)
+        progress_frame.rowconfigure(3, weight=1)
 
         ttk.Label(progress_frame, textvariable=self.status_var, wraplength=420).grid(row=0, column=0, sticky="w")
         ttk.Progressbar(progress_frame, variable=self.progress_var, maximum=1.0).grid(row=1, column=0, sticky="ew", pady=(10, 8))
         ttk.Label(progress_frame, textvariable=self.frame_count_status_var).grid(row=2, column=0, sticky="nw")
 
-        verify_frame = ttk.LabelFrame(progress_frame, text="CNN 即時驗證", padding=12)
-        verify_frame.grid(row=3, column=0, sticky="ew", pady=(12, 0))
-        verify_frame.columnconfigure(1, weight=1)
-
-        ttk.Label(verify_frame, text="待驗證身分").grid(row=0, column=0, sticky="w")
-        self.identity_box = ttk.Combobox(verify_frame, textvariable=self.identity_var, state="disabled", width=12)
-        self.identity_box.grid(row=0, column=1, sticky="ew", padx=8)
-        self.identity_box.bind("<<ComboboxSelected>>", self._on_identity_selected)
-        self.verify_button = ttk.Button(
-            verify_frame, text="開始驗證", state="disabled", command=lambda: self._start_capture(verify=True),
-        )
-        self.verify_button.grid(row=0, column=2, sticky="e")
-        ttk.Label(verify_frame, textvariable=self.verification_status_var, wraplength=380).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(8, 0),
-        )
-
         browser_frame = ttk.LabelFrame(progress_frame, text="Saved recordings", padding=12)
-        browser_frame.grid(row=4, column=0, sticky="nsew", pady=(12, 0))
+        browser_frame.grid(row=3, column=0, sticky="nsew", pady=(12, 0))
         browser_frame.columnconfigure(0, weight=1)
         browser_frame.rowconfigure(1, weight=1)
 
@@ -322,51 +301,22 @@ class PressureMatrixApp(tk.Tk):
             if not self._closing:
                 raise
 
-    def _load_verifier(self) -> None:
-        def worker() -> None:
-            try:
-                verifier = CNNVerifier()
-            except Exception as exc:
-                self._post_to_ui(lambda exc=exc: self.verification_status_var.set(f"CNN 載入失敗 · {exc}"))
-                return
-            self._post_to_ui(lambda: self._verifier_ready(verifier))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _verifier_ready(self, verifier: CNNVerifier) -> None:
-        self._verifier = verifier
-        self.identity_box.configure(values=verifier.identities)
-        self.verification_status_var.set("模型已載入，請選擇待驗證身分。")
-        self._update_capture_controls()
-
-    def _on_identity_selected(self, _event) -> None:
-        self.verification_status_var.set("請在開始驗證時按壓感測器。")
-        self._update_capture_controls()
-
-    def _start_capture(self, *, verify: bool = False) -> None:
+    def _start_capture(self) -> None:
         if self._capture_in_progress:
             return
 
-        verifier = self._verifier if verify else None
-        if verify:
-            label = self.identity_var.get()
-            if verifier is None or label not in verifier.identities:
-                return
-            target_frame_count = verifier.target_frames
-            self.verification_status_var.set("準備收集…")
-        else:
-            try:
-                target_frame_count = int(self.frame_count_var.get())
-                if target_frame_count <= 0:
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Invalid input", "Fixed frames must be a positive integer.")
-                return
+        try:
+            target_frame_count = int(self.frame_count_var.get())
+            if target_frame_count <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid input", "Fixed frames must be a positive integer.")
+            return
 
-            label = self.label_var.get().strip()
-            if not label:
-                messagebox.showerror("Missing label", "Please enter a class label before starting capture.")
-                return
+        label = self.label_var.get().strip()
+        if not label:
+            messagebox.showerror("Missing label", "Please enter a class label before starting capture.")
+            return
 
         dataset_root = Path(self.dataset_root_var.get()).expanduser()
         profile = self.runtime_profile
@@ -385,31 +335,16 @@ class PressureMatrixApp(tk.Tk):
 
         def launch_capture() -> None:
             self.status_var.set("Capturing live sensor data...")
-            if verifier is not None:
-                self.verification_status_var.set("收集中…")
 
             def worker() -> None:
                 try:
-                    if verifier is None:
-                        recording = capture_and_save_recording(
-                            profile, dataset_root, label, target_frame_count, frame_callback, progress_callback,
-                        )
-                        self._post_to_ui(lambda: self._capture_succeeded(recording))
-                    else:
-                        frames = capture_frames_by_count(
-                            profile, target_frame_count, frame_callback, progress_callback, timeout_seconds=10.0,
-                        )
-                        self._post_to_ui(lambda: self.verification_status_var.set("CNN 判定中…"))
-                        result = verifier.verify(frames, label)
-                        self._post_to_ui(lambda: self._verification_finished(result))
-                except (TimeoutError, serial.SerialException) as exc:
-                    if verifier is None:
-                        self._post_to_ui(lambda exc=exc: self._capture_failed(exc))
-                    else:
-                        retry = VerificationResult("retry", str(exc))
-                        self._post_to_ui(lambda: self._verification_finished(retry, capture_complete=False))
+                    recording = capture_and_save_recording(
+                        profile, dataset_root, label, target_frame_count, frame_callback, progress_callback,
+                    )
                 except Exception as exc:
-                    self._post_to_ui(lambda exc=exc: self._capture_failed(exc, verify=verify))
+                    self._post_to_ui(lambda exc=exc: self._capture_failed(exc))
+                    return
+                self._post_to_ui(lambda: self._capture_succeeded(recording))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -443,18 +378,9 @@ class PressureMatrixApp(tk.Tk):
         self.refresh_dataset_browser()
         self._finish_capture()
 
-    def _capture_failed(self, exc: Exception, *, verify: bool = False) -> None:
+    def _capture_failed(self, exc: Exception) -> None:
         self.status_var.set("Capture failed.")
-        if verify:
-            self.verification_status_var.set(f"驗證發生錯誤 · {exc}")
-        else:
-            messagebox.showerror("Capture failed", str(exc))
-        self._finish_capture()
-
-    def _verification_finished(self, result: VerificationResult, *, capture_complete: bool = True) -> None:
-        title = {"pass": "通過", "fail": "未通過", "retry": "請重測"}[result.outcome]
-        self.verification_status_var.set(f"{title} · {result.detail}")
-        self.status_var.set("Verification complete." if capture_complete else "Sensor capture interrupted.")
+        messagebox.showerror("Capture failed", str(exc))
         self._finish_capture()
 
     def _finish_capture(self) -> None:
@@ -464,9 +390,6 @@ class PressureMatrixApp(tk.Tk):
 
     def _update_capture_controls(self) -> None:
         self.start_button.configure(state="disabled" if self._capture_in_progress else "normal")
-        can_choose = not self._capture_in_progress and self._verifier is not None
-        self.identity_box.configure(state="readonly" if can_choose else "disabled")
-        self.verify_button.configure(state="normal" if can_choose and self.identity_var.get() else "disabled")
 
     def _refresh_com_ports(self):
         ports = [p.device for p in serial.tools.list_ports.comports()]

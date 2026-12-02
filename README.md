@@ -8,7 +8,7 @@ Identifies people by the way they press on a 4×4 pressure sensor. A desktop app
 - **Labeled recording**: records a fixed number of frames per press and saves them as a CSV under `dataset/<label>/`.
 - **Playback**: replays any saved recording on the same heatmap.
 - **CNN classifier**: trains and evaluates a 3D CNN on the recordings.
-- **Live CNN verification**: checks a claimed identity after one sensor capture.
+- **Live CNN identification**: names who pressed the sensor, or answers "unknown", with an adjustable threshold.
 - **Baselines**: KNN and random-forest classifiers on the same data.
 - **Standalone app**: packages the desktop app as a Windows `.exe`.
 
@@ -33,6 +33,8 @@ pip install -r requirements-cnn.txt   # adds PyTorch for the CNN
 ```
 .
 ├── desktop_app.py               # starts the data-collection app
+├── identify_app.py              # starts the live identification app
+├── build_centroids.py           # computes the centroids the identification app needs
 ├── curve_viewer.py              # starts the recording curve viewer
 ├── build_exe.ps1                # packages the app into a Windows .exe
 ├── train_cnn.py                 # trains the CNN
@@ -45,6 +47,8 @@ pip install -r requirements-cnn.txt   # adds PyTorch for the CNN
 ├── compare_open_set.py          # compares models on the open-set test
 ├── force_matrix_biometrics/
 │   ├── app.py                   # Tkinter app: live heatmap, recording, playback
+│   ├── identify_app.py          # Tkinter app: names who pressed the sensor
+│   ├── identification.py        # scores a press against the enrolled people's centroids
 │   ├── curve_viewer.py          # Tkinter app: plots the pressure curves of saved recordings
 │   ├── recording.py             # records frames, saves and loads recording CSVs
 │   ├── serial_io.py             # reads and decodes sensor packets
@@ -79,11 +83,45 @@ To replay a recording, select it under **Saved recordings** and click **Preview 
 
 To train the CNN on a new person, the label must exactly match a name in `DEFAULT_LABELS` (see [CNN Training and Evaluation](#cnn-training-and-evaluation)).
 
-### Live CNN verification
+### Live CNN identification
 
-Run `python desktop_app.py` from the source checkout with `requirements-cnn.txt` installed. Select the sensor port and wait for the CNN to load. In **CNN 即時驗證**, choose the claimed identity and click **開始驗證** while pressing the sensor. The app captures the model's required 50 frames and shows **通過** (pass), **未通過** (fail), or **請重測** (retry). Use **Start Capture** to save a labeled training CSV.
+`identify_app.py` names the person who pressed the sensor, or answers **不認識** (unknown) when the press is not close enough to anyone enrolled. Nobody selects a name first. It is separate from the recording app, which needs neither PyTorch nor a model.
 
-The default checkpoint is `models/cnn2000_time_epoch250_lr2e-4`. A claim passes when the claimed identity is the CNN's top prediction and its softmax score reaches 0.50. The threshold was selected on the first half of each class's held-out recordings. The remaining recordings test known identities and background. Performance on new people and live sessions still needs to be measured.
+1. Install `requirements-cnn.txt`, close the recording app (only one program can open the sensor's port at a time) and run `python identify_app.py`.
+2. Select the sensor port and wait for **CNN 即時辨識** to report that the model has loaded.
+3. Click **開始辨識** and press the sensor. The app captures one 50-frame recording, the same length as the training recordings.
+4. The result is a name, **不認識**, or **請重測** (no press was detected, or the sensor stopped sending frames). Below it are the three most similar people and their similarity.
+5. Drag the **門檻** slider to make the decision stricter or looser. Moving it re-decides the last press without pressing again.
+
+How a press is scored:
+
+- The press goes through the model's own preprocessing: the onset window and baseline subtraction, with the tail correction saved in its `metadata.json`.
+- The CNN turns the press into 32 values (`embed`, the layer before the classifier).
+- The app computes the cosine similarity to each person's centroid. The press gets the most similar person's name when that similarity reaches the threshold.
+- This is the centroid scorer of `evaluate_open_set.py`, which rejected strangers better than softmax probability.
+
+The model is `models/cnn2400_onset_time_epoch250_lr3e-4`. Its centroids are in `centroids.json` next to it, built from every recording of each enrolled person. Rebuild them after you add recordings or change the model:
+
+```powershell
+python build_centroids.py                                   # default model, dataset/
+python build_centroids.py --model-dir models\<name> --dataset-root D:\path\to\dataset
+```
+
+The default threshold is 0.85. In the day-split open-set experiments (a stranger left out, a day held out), a threshold near 0.85 let about 10% of strangers' single presses in and named about 45% of enrolled people's presses correctly. Higher thresholds keep more strangers out and reject more enrolled people. These figures come from offline recordings; live accuracy still needs to be measured.
+
+### View recording curves
+
+`curve_viewer.py` plots the pressure curves of saved recordings, for checking or comparing data without the sensor:
+
+```powershell
+python curve_viewer.py                                   # browse dataset/
+python curve_viewer.py --dataset-root D:\path\to\dataset  # browse another folder
+```
+
+- The left panel lists recordings grouped by folder. The filter box matches folder or file names, for example `Jay` or `20261029`.
+- Selecting a recording plots it immediately. Ctrl+click or Shift+click selects several to compare. **Pin selected** keeps recordings on the plot while you browse others.
+- Options: overlay the curves or draw one plot each; plot the total of all 16 cells or each cell; subtract the baseline (mean of the first 5 frames); color by label; share the Y axis.
+- Values are shown as raw / 256.
 
 ### Build a standalone EXE
 

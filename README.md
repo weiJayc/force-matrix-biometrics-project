@@ -8,6 +8,7 @@ Identifies people by the way they press on a 4×4 pressure sensor. A desktop app
 - **Labeled recording**: records a fixed number of frames per press and saves them as a CSV under `dataset/<label>/`.
 - **Playback**: replays any saved recording on the same heatmap.
 - **CNN classifier**: trains and evaluates a 3D CNN on the recordings.
+- **Live CNN identification**: names who pressed the sensor, or answers "unknown", with an adjustable threshold.
 - **Baselines**: KNN and random-forest classifiers on the same data.
 - **Standalone app**: packages the desktop app as a Windows `.exe`.
 
@@ -32,6 +33,8 @@ pip install -r requirements-cnn.txt   # adds PyTorch for the CNN
 ```
 .
 ├── desktop_app.py               # starts the data-collection app
+├── identify_app.py              # starts the live identification app
+├── build_centroids.py           # computes the centroids the identification app needs
 ├── curve_viewer.py              # starts the recording curve viewer
 ├── build_exe.ps1                # packages the app into a Windows .exe
 ├── train_cnn.py                 # trains the CNN
@@ -44,6 +47,8 @@ pip install -r requirements-cnn.txt   # adds PyTorch for the CNN
 ├── compare_open_set.py          # compares models on the open-set test
 ├── force_matrix_biometrics/
 │   ├── app.py                   # Tkinter app: live heatmap, recording, playback
+│   ├── identify_app.py          # Tkinter app: names who pressed the sensor
+│   ├── identification.py        # scores a press against the enrolled people's centroids
 │   ├── curve_viewer.py          # Tkinter app: plots the pressure curves of saved recordings
 │   ├── recording.py             # records frames, saves and loads recording CSVs
 │   ├── serial_io.py             # reads and decodes sensor packets
@@ -77,6 +82,33 @@ python desktop_app.py
 To replay a recording, select it under **Saved recordings** and click **Preview selected**. Click **Refresh** to rescan the folder.
 
 To train the CNN on a new person, the label must exactly match a name in `DEFAULT_LABELS` (see [CNN Training and Evaluation](#cnn-training-and-evaluation)).
+
+### Live CNN identification
+
+`identify_app.py` names the person who pressed the sensor, or answers **不認識** (unknown) when the press is not close enough to anyone enrolled. Nobody selects a name first. It is separate from the recording app, which needs neither PyTorch nor a model.
+
+1. Install `requirements-cnn.txt`, close the recording app (only one program can open the sensor's port at a time) and run `python identify_app.py`.
+2. Select the sensor port and keep off the sensor while the model loads and the app shows **準備中**.
+3. When the app shows **請按壓感測器**, press the sensor. There is no start button: every press is detected and scored on its own. Release the sensor before the next press.
+4. The result is a name or **不認識**. Below it are the three most similar people and their similarity.
+5. Drag the **門檻** slider to make the decision stricter or looser. Moving it re-decides the last press without pressing again.
+
+How a press is scored:
+
+- `PressDetector` tests every incoming frame with `find_onset`, the rule used on the training recordings. When it fires, the baseline and the 4 frames before the onset come from frames already buffered, and the app waits for the rest of the 28-frame window. The window is the same one training cuts from a recording.
+- It listens again once the signal drops below 25% of the press's peak rise. A press that is held down is scored once.
+- The CNN turns the press into 32 values (`embed`, the layer before the classifier).
+- The app computes the cosine similarity to each person's centroid. The press gets the most similar person's name when that similarity reaches the threshold.
+- This is the centroid scorer of `evaluate_open_set.py`, which rejected strangers better than softmax probability.
+
+The model is `models/cnn2400_onset_time_epoch250_lr2e-4`, trained with the learning rate of the open-set experiments that the threshold comes from. Its centroids are in `centroids.json` next to it, built from every recording of each enrolled person. Rebuild them after you add recordings or change the model:
+
+```powershell
+python build_centroids.py                                   # default model, dataset/
+python build_centroids.py --model-dir models\<name> --dataset-root D:\path\to\dataset
+```
+
+The default threshold is 0.85. In the day-split open-set experiments (a stranger left out, a day held out), a threshold near 0.85 let about 10% of strangers' single presses in and named about 43% of enrolled people's presses correctly. Higher thresholds keep more strangers out and reject more enrolled people. These figures come from offline recordings; live accuracy still needs to be measured.
 
 ### View recording curves
 

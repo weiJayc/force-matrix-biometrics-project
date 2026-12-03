@@ -6,7 +6,7 @@ import tkinter as tk
 import serial
 import serial.tools.list_ports
 from pathlib import Path
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
@@ -15,10 +15,16 @@ from matplotlib.figure import Figure
 from matplotlib.image import AxesImage
 from matplotlib.text import Text
 
-from .profiles import HEATMAP_PROFILE
-from .recording import capture_and_save_recording, discover_recording_csv_files, load_recording_csv
 from .config import SerialProfile
+from .profiles import HEATMAP_PROFILE
+from .recording import (
+    RecordingResult,
+    capture_and_save_recording,
+    discover_recording_csv_files,
+    load_recording_csv,
+)
 from .serial_io import open_serial, packet_to_grid, read_one_packet
+
 
 class PressureMatrixApp(tk.Tk):
     def __init__(self) -> None:
@@ -45,7 +51,8 @@ class PressureMatrixApp(tk.Tk):
         self.frame_count_status_var = tk.StringVar(value="0 frames captured")
         self.preview_status_var = tk.StringVar(value="No saved recording selected.")
 
-        self._capture_thread: threading.Thread | None = None
+        self._capture_in_progress = False
+        self._closing = False
         self._heatmap_image: AxesImage | None = None
         self._heatmap_texts: list[list[Text]] = []
         self._preview_files: list[Path] = []
@@ -62,9 +69,6 @@ class PressureMatrixApp(tk.Tk):
         self._refresh_com_ports()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(0, self._start_live_preview)
-
-
-    
 
     def _build_layout(self) -> None:
         self.columnconfigure(0, weight=1)
@@ -198,6 +202,8 @@ class PressureMatrixApp(tk.Tk):
             self._current_preview_index = selection[0]
 
     def preview_selected_recording(self) -> None:
+        if self._capture_in_progress:
+            return
         if not self._preview_files:
             messagebox.showinfo("Preview", "No saved recordings are available yet.")
             return
@@ -222,6 +228,8 @@ class PressureMatrixApp(tk.Tk):
             return
 
         def begin_playback() -> None:
+            if self._capture_in_progress:
+                return
             self._stop_preview_playback()
             self._preview_playback_frames = list(frames)
             self._preview_playback_index = 0
@@ -284,16 +292,25 @@ class PressureMatrixApp(tk.Tk):
                 self._heatmap_texts[row_index][col_index].set_text(str(int(value)))
         self._canvas.draw_idle()
 
-    def _start_capture(self) -> None:
-        if self._capture_thread and self._capture_thread.is_alive():
+    def _post_to_ui(self, callback: Callable[[], None]) -> None:
+        if self._closing:
             return
+        try:
+            self.after(0, callback)
+        except (RuntimeError, tk.TclError):
+            if not self._closing:
+                raise
 
-        self._stop_preview_playback()
+    def _start_capture(self) -> None:
+        if self._capture_in_progress:
+            return
 
         try:
             target_frame_count = int(self.frame_count_var.get())
+            if target_frame_count <= 0:
+                raise ValueError
         except ValueError:
-            messagebox.showerror("Invalid input", "Fixed frames must be numeric values.")
+            messagebox.showerror("Invalid input", "Fixed frames must be a positive integer.")
             return
 
         label = self.label_var.get().strip()
@@ -302,46 +319,34 @@ class PressureMatrixApp(tk.Tk):
             return
 
         dataset_root = Path(self.dataset_root_var.get()).expanduser()
-        self._set_capture_ui_enabled(False)
+        profile = self.runtime_profile
+        self._stop_preview_playback()
+        self._capture_in_progress = True
+        self._update_capture_controls()
         self.progress_var.set(0.0)
         self.status_var.set("Preparing capture...")
         self.frame_count_status_var.set("0 frames captured")
 
         def frame_callback(frame, frame_count: int) -> None:
-            self.after(0, lambda frame=frame, frame_count=frame_count: self._update_heatmap(frame, frame_count))
+            self._post_to_ui(lambda: self._update_heatmap(frame, frame_count))
 
-        def progress_callback(progress: float,  frame_count: int) -> None:
-            self.after(
-                0,
-                lambda progress=progress,  frame_count=frame_count: self._update_progress(
-                    progress,
-                    #elapsed_seconds,
-                    frame_count,
-                ),
-            )
+        def progress_callback(progress: float, frame_count: int) -> None:
+            self._post_to_ui(lambda: self._update_progress(progress, frame_count))
 
         def launch_capture() -> None:
             self.status_var.set("Capturing live sensor data...")
 
             def worker() -> None:
                 try:
-                    result = capture_and_save_recording(
-                        profile=self.runtime_profile,
-                        dataset_root=dataset_root,
-                        label=label,
-                        target_frame_count=target_frame_count,
-                        frame_callback=frame_callback,
-                        progress_callback=progress_callback,
-
+                    recording = capture_and_save_recording(
+                        profile, dataset_root, label, target_frame_count, frame_callback, progress_callback,
                     )
-                except Exception as exc:  # pragma: no cover - surfaced in the UI
-                    self.after(0, lambda exc=exc: self._capture_failed(exc))
+                except Exception as exc:
+                    self._post_to_ui(lambda exc=exc: self._capture_failed(exc))
                     return
+                self._post_to_ui(lambda: self._capture_succeeded(recording))
 
-                self.after(0, lambda result=result: self._capture_succeeded(result))
-
-            self._capture_thread = threading.Thread(target=worker, daemon=True)
-            self._capture_thread.start()
+            threading.Thread(target=worker, daemon=True).start()
 
         self._stop_live_preview(launch_capture)
 
@@ -362,8 +367,7 @@ class PressureMatrixApp(tk.Tk):
             f"Captured {frame_count} frames"
         )
 
-    def _capture_succeeded(self, result) -> None:
-        self._set_capture_ui_enabled(True)
+    def _capture_succeeded(self, result: RecordingResult) -> None:
         self.progress_var.set(1.0)
         self.status_var.set(
             f"Saved {result.normalized_frame_count} frames to {result.csv_path}"
@@ -372,18 +376,20 @@ class PressureMatrixApp(tk.Tk):
             f"{result.raw_frame_count} raw frames -> {result.normalized_frame_count} normalized frames"
         )
         self.refresh_dataset_browser()
-        self._start_live_preview()
+        self._finish_capture()
 
     def _capture_failed(self, exc: Exception) -> None:
-        self._set_capture_ui_enabled(True)
         self.status_var.set("Capture failed.")
         messagebox.showerror("Capture failed", str(exc))
+        self._finish_capture()
+
+    def _finish_capture(self) -> None:
+        self._capture_in_progress = False
+        self._update_capture_controls()
         self._start_live_preview()
 
-    def _set_capture_ui_enabled(self, enabled: bool) -> None:
-        state = "normal" if enabled else "disabled"
-        for widget in (self.start_button,):
-            widget.configure(state=state)
+    def _update_capture_controls(self) -> None:
+        self.start_button.configure(state="disabled" if self._capture_in_progress else "normal")
 
     def _refresh_com_ports(self):
         ports = [p.device for p in serial.tools.list_ports.comports()]
@@ -421,7 +427,7 @@ class PressureMatrixApp(tk.Tk):
         )
 
     def _start_live_preview(self) -> None:
-        if self._live_thread and self._live_thread.is_alive():
+        if self._capture_in_progress or (self._live_thread and self._live_thread.is_alive()):
             return
 
         self._live_stop_event.clear()
@@ -541,6 +547,7 @@ class PressureMatrixApp(tk.Tk):
             self._live_thread = None
 
     def _on_close(self) -> None:
+        self._closing = True
         self._stop_preview_playback()
         self._stop_live_preview()
         self.destroy()

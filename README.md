@@ -88,26 +88,27 @@ To train the CNN on a new person, the label must exactly match a name in `DEFAUL
 `identify_app.py` names the person who pressed the sensor, or answers **不認識** (unknown) when the press is not close enough to anyone enrolled. Nobody selects a name first. It is separate from the recording app, which needs neither PyTorch nor a model.
 
 1. Install `requirements-cnn.txt`, close the recording app (only one program can open the sensor's port at a time) and run `python identify_app.py`.
-2. Select the sensor port and wait for **CNN 即時辨識** to report that the model has loaded.
-3. Click **開始辨識** and press the sensor. The app captures one 50-frame recording, the same length as the training recordings.
-4. The result is a name, **不認識**, or **請重測** (no press was detected, or the sensor stopped sending frames). Below it are the three most similar people and their similarity.
+2. Select the sensor port and keep off the sensor while the model loads and the app shows **準備中**.
+3. When the app shows **請按壓感測器**, press the sensor. There is no start button: every press is detected and scored on its own. Release the sensor before the next press.
+4. The result is a name or **不認識**. Below it are the three most similar people and their similarity.
 5. Drag the **門檻** slider to make the decision stricter or looser. Moving it re-decides the last press without pressing again.
 
 How a press is scored:
 
-- The press goes through the model's own preprocessing: the onset window and baseline subtraction, with the tail correction saved in its `metadata.json`.
+- `PressDetector` tests every incoming frame with `find_onset`, the rule used on the training recordings. When it fires, the baseline and the 4 frames before the onset come from frames already buffered, and the app waits for the rest of the 28-frame window. The window is the same one training cuts from a recording.
+- It listens again once the signal drops below 25% of the press's peak rise. A press that is held down is scored once.
 - The CNN turns the press into 32 values (`embed`, the layer before the classifier).
 - The app computes the cosine similarity to each person's centroid. The press gets the most similar person's name when that similarity reaches the threshold.
 - This is the centroid scorer of `evaluate_open_set.py`, which rejected strangers better than softmax probability.
 
-The model is `models/cnn2400_onset_time_epoch250_lr3e-4`. Its centroids are in `centroids.json` next to it, built from every recording of each enrolled person. Rebuild them after you add recordings or change the model:
+The model is `models/cnn2400_onset_time_epoch250_lr2e-4`, trained with the learning rate of the open-set experiments that the threshold comes from. Its centroids are in `centroids.json` next to it, built from every recording of each enrolled person. Rebuild them after you add recordings or change the model:
 
 ```powershell
 python build_centroids.py                                   # default model, dataset/
 python build_centroids.py --model-dir models\<name> --dataset-root D:\path\to\dataset
 ```
 
-The default threshold is 0.85. In the day-split open-set experiments (a stranger left out, a day held out), a threshold near 0.85 let about 10% of strangers' single presses in and named about 45% of enrolled people's presses correctly. Higher thresholds keep more strangers out and reject more enrolled people. These figures come from offline recordings; live accuracy still needs to be measured.
+The default threshold is 0.85. In the day-split open-set experiments (a stranger left out, a day held out), a threshold near 0.85 let about 10% of strangers' single presses in and named about 43% of enrolled people's presses correctly. Higher thresholds keep more strangers out and reject more enrolled people. These figures come from offline recordings; live accuracy still needs to be measured.
 
 ### View recording curves
 

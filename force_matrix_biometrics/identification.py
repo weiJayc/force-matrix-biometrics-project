@@ -1,7 +1,7 @@
 """Live open-set identification: name the person who pressed the sensor, or answer "unknown".
 
-A press is turned into the model's input exactly as in training (onset window or resize),
-the CNN's 32-value feature vector (embed) is taken, and its cosine similarity to each enrolled
+PressDetector cuts each press out of the live frame stream as the same onset window the model was
+trained on. The CNN's 32-value feature vector (embed) is taken, and its cosine similarity to each enrolled
 person's centroid is computed. The most similar person is named when the similarity reaches the
 threshold; otherwise the press is unknown. This is the "centroid distance" scorer of
 evaluate_open_set.py (distance_scores), which rejected strangers better than softmax.
@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,33 +25,39 @@ import numpy as np
 
 from .cnn import (
     DEFAULT_MAX_VALUE,
+    Frame,
     OnsetConfig,
-    RecordingSample,
     _require_torch,
     build_dataset_bundle,
     build_model_from_metadata,
-    build_onset_sample,
+    extract_window,
     find_onset,
+    frame_totals,
+    pre_onset_baseline,
     recording_day,
-    resize_frames,
 )
 
 
-DEFAULT_MODEL_DIR = Path(__file__).resolve().parents[1] / "models" / "cnn2400_onset_time_epoch250_lr3e-4"
+DEFAULT_MODEL_DIR = Path(__file__).resolve().parents[1] / "models" / "cnn2400_onset_time_epoch250_lr2e-4"
 CENTROIDS_FILE = "centroids.json"
 # Day-split experiments (one stranger left out per fold): at 0.85 about 10% of strangers' single
-# presses were accepted, and about 45% of enrolled people's presses were named correctly.
+# presses were accepted, and about 43% of enrolled people's presses were named correctly.
 DEFAULT_THRESHOLD = 0.85
+# A press counts as released once the signal drops below this share of its peak rise (at least
+# onset_threshold). Relative to the press, because the resting level itself moves between presses.
+RELEASE_FRACTION = 0.25
+# Listen again after this many frames even if the signal never came back down, so that an object
+# left on the sensor or a shifted baseline cannot block detection for good.
+MAX_HOLD_FRAMES = 300
 
 
 @dataclass(frozen=True)
 class IdentificationResult:
-    """outcome "identified" names `name`; "unknown" means no one reached the threshold;
-    "retry" means the press could not be scored (see `detail`)."""
+    """outcome "identified" names `name`; "unknown" means no one reached the threshold."""
 
-    outcome: Literal["identified", "unknown", "retry"]
+    outcome: Literal["identified", "unknown"]
     name: str | None
-    # (person, cosine similarity), most similar first. Empty for "retry".
+    # (person, cosine similarity), most similar first.
     similarities: tuple[tuple[str, float], ...]
     detail: str
 
@@ -66,6 +71,64 @@ def decide(similarities: Sequence[tuple[str, float]], threshold: float) -> Ident
     return IdentificationResult(
         "unknown", None, ranked, f"最像 {best_name}，相似度 {best_score:.3f} < 門檻 {threshold:.2f}"
     )
+
+
+class PressDetector:
+    """Cuts presses out of a live frame stream, fed one frame at a time.
+
+    Every frame is tested with find_onset, the rule used on the training recordings. When it
+    fires, the baseline and pre_onset_frames come from the frames already buffered, and the rest
+    of the window from the frames that follow. Because the frames before the press are always
+    there, the training pipeline's fallback for presses that began before the recording is not
+    needed. After a press it waits for the release, or one long press would be detected repeatedly.
+    """
+
+    def __init__(self, config: OnsetConfig) -> None:
+        self._config = config
+        # Position of the tested frame in the buffer: the fewest earlier frames find_onset needs.
+        self._onset = config.earliest_onset
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget everything buffered. Call after a gap in the stream."""
+        self._frames: list[Frame] = []
+        self._release_level: float | None = None
+        self._held_frames = 0
+        # arming: filling the buffer; ready: waiting for a press; collecting; holding: not released
+        self.phase: Literal["arming", "ready", "collecting", "holding"] = "arming"
+
+    def feed(self, frame: np.ndarray) -> list[Frame] | None:
+        """Add one frame. Returns the model's input window when a press is complete."""
+        config = self._config
+        raw = frame.tolist()
+        if self._release_level is not None:
+            self._held_frames += 1
+            if frame_totals([raw])[0] > self._release_level and self._held_frames < MAX_HOLD_FRAMES:
+                self._frames.clear()
+                return None
+
+        self._frames.append(raw)
+        if self.phase != "collecting":
+            needed = self._onset + 2  # find_onset also looks at the frame after the tested one
+            del self._frames[:-needed]
+            if len(self._frames) < needed:
+                return None
+            self._release_level = None
+            self.phase = "ready"
+            if find_onset(self._frames, config) is None:
+                return None
+            self.phase = "collecting"
+
+        start = self._onset - config.pre_onset_frames
+        if len(self._frames) < start + config.window_frames:
+            return None
+        baseline = pre_onset_baseline(self._frames, self._onset, config)
+        window = extract_window(self._frames, start, baseline, config.window_frames)
+        self.reset()
+        self.phase = "holding"
+        rise = max(config.onset_threshold, RELEASE_FRACTION * max(frame_totals(window)))
+        self._release_level = frame_totals([baseline])[0] + rise
+        return window
 
 
 def _unit_rows(vectors: np.ndarray) -> np.ndarray:
@@ -98,45 +161,23 @@ class CNNIdentifier:
         if tuple(enrolled["labels"]) != tuple(meta["labels"]):
             raise ValueError(f"{CENTROIDS_FILE} does not match the model's labels; rerun build_centroids.py")
 
+        if meta["preprocess"] != "onset":
+            raise ValueError("Live identification needs a model trained with --preprocess onset")
+
         self.labels: tuple[str, ...] = tuple(meta["labels"])
-        self.recording_frames = int(enrolled["recording_frames"])
-        self.grid_shape = (int(meta["rows"]), int(meta["cols"]))
-        self._preprocess = meta["preprocess"]
-        self._target_frames = int(meta["target_frames"])
-        self._onset_config = OnsetConfig(**meta["onset_config"]) if self._preprocess == "onset" else None
-        self._tail_correction = meta.get("tail_correction")
+        self.onset_config = OnsetConfig(**meta["onset_config"])
         self._center = np.asarray(enrolled["center"], dtype=np.float64)
         self._centroids = np.asarray(enrolled["centroids"], dtype=np.float64)
-
-    def model_input(self, frames: Sequence[np.ndarray]) -> list | str:
-        """The model's input window for one press, or a message saying why it cannot be scored."""
-        data = np.asarray(frames, dtype=np.float64)
-        if data.ndim != 3 or data.shape[1:] != self.grid_shape:
-            return "感測矩陣的尺寸與模型設定不符。"
-        if not np.isfinite(data).all():
-            return "感測值無效。"
-        raw = data.tolist()
-        if self._onset_config is None:
-            return resize_frames(raw, self._target_frames)
-
-        onset = find_onset(raw, self._onset_config)
-        if onset is None:
-            return "未偵測到按壓，請在收集期間按壓感測器。"
-        sample = RecordingSample(path=Path("live"), label="", frames=raw, raw_frames=raw, onset=onset)
-        return build_onset_sample(sample, self._tail_correction, self._onset_config).frames
 
     def similarities(self, windows: Sequence) -> np.ndarray:
         """Cosine similarity of each window to each enrolled person: shape (windows, people)."""
         features = _embed(self._torch, self._model, windows)
         return _unit_rows(features - self._center) @ self._centroids.T
 
-    def identify(self, frames: Sequence[np.ndarray], threshold: float = DEFAULT_THRESHOLD) -> IdentificationResult:
-        window = self.model_input(frames)
-        if isinstance(window, str):
-            return IdentificationResult("retry", None, (), window)
+    def rank(self, window: list[Frame]) -> tuple[tuple[str, float], ...]:
+        """(person, similarity) for one window from PressDetector, most similar first. See decide()."""
         scores = self.similarities([window])[0]
-        order = np.argsort(scores)[::-1]
-        return decide(tuple((self.labels[i], float(scores[i])) for i in order), threshold)
+        return tuple((self.labels[i], float(scores[i])) for i in np.argsort(scores)[::-1])
 
 
 def build_centroids(model_dir: Path = DEFAULT_MODEL_DIR, dataset_root: Path = Path("dataset")) -> dict[str, Any]:
@@ -154,7 +195,7 @@ def build_centroids(model_dir: Path = DEFAULT_MODEL_DIR, dataset_root: Path = Pa
         seed=0,
         preprocess=meta["preprocess"],
         onset_config=onset_config,
-        tail_correction=meta.get("tail_correction"),  # the model's own, as at live time
+        tail_correction=meta.get("tail_correction"),
     )
     samples = bundle.train_samples
     features = np.concatenate([
@@ -168,13 +209,11 @@ def build_centroids(model_dir: Path = DEFAULT_MODEL_DIR, dataset_root: Path = Pa
     unit = _unit_rows(features - center)
     centroids = _unit_rows(np.stack([unit[y == c].mean(axis=0) for c in range(len(labels))]))
 
-    lengths = Counter(len(s.raw_frames or s.frames) for s in samples)
     days = sorted({recording_day(s.path) for s in samples})
     return {
         "labels": list(labels),
         "center": center.tolist(),
         "centroids": centroids.tolist(),
-        "recording_frames": lengths.most_common(1)[0][0],
         "enrollment_counts": {label: int((y == i).sum()) for i, label in enumerate(labels)},
         "enrollment_days": days,
         "dataset_root": str(dataset_root),
@@ -194,4 +233,4 @@ def main(argv: list[str] | None = None) -> None:
     counts = ", ".join(f"{k} {v}" for k, v in enrolled["enrollment_counts"].items())
     print(f"Wrote {path}")
     print(f"Enrollment presses: {counts}")
-    print(f"Days: {', '.join(enrolled['enrollment_days'])}; recordings are {enrolled['recording_frames']} frames")
+    print(f"Days: {', '.join(enrolled['enrollment_days'])}")

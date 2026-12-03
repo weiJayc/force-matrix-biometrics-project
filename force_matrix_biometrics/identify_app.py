@@ -1,5 +1,7 @@
 """Live identification app: press the sensor and see who it is, or "unknown".
 
+There is no start button. The app watches the sensor all the time and scores every press it detects.
+
 Separate from the recording app (desktop_app.py), which needs neither PyTorch nor a model. The
 model and the scoring live in identification.py; this file is only the sensor and the window.
 
@@ -18,19 +20,25 @@ import numpy as np
 import serial
 import serial.tools.list_ports
 
+from .cnn import Frame
 from .config import SerialProfile
-from .identification import DEFAULT_THRESHOLD, CNNIdentifier, IdentificationResult, decide
+from .identification import DEFAULT_THRESHOLD, CNNIdentifier, IdentificationResult, PressDetector, decide
 from .profiles import HEATMAP_PROFILE
 from .serial_io import open_serial, packet_to_grid, read_one_packet
 
-CAPTURE_TIMEOUT_SECONDS = 10.0
 TICK_MS = 40
-RESULT_COLORS = {"identified": "#1a7f37", "unknown": "#b42318", "retry": "#6b6b6b"}
+RESULT_COLORS = {"identified": "#1a7f37", "unknown": "#b42318"}
+PHASE_TEXT = {
+    "arming": "準備中，請先不要碰感測器…",
+    "ready": "請按壓感測器",
+    "collecting": "偵測到按壓，收集中…",
+    "holding": "請放開感測器",
+}
 
 
 class SensorReader:
-    """Reads the sensor on a background thread: keeps the latest frame for the heatmap and, on
-    request, collects the next frames for one identification."""
+    """Reads the sensor on a background thread: keeps the latest frame for the heatmap and, once
+    a detector is set, the window of the latest press."""
 
     def __init__(self, profile: SerialProfile) -> None:
         self.status = "尚未連線"
@@ -39,8 +47,8 @@ class SensorReader:
         self._stop = threading.Event()
         self._latest: np.ndarray | None = None
         self._frame_number = 0
-        self._capture: list[np.ndarray] | None = None
-        self._capture_target = 0
+        self._window: list[Frame] | None = None
+        self.detector: PressDetector | None = None
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
@@ -56,20 +64,15 @@ class SensorReader:
         with self._lock:
             return self._frame_number, self._latest
 
-    def start_capture(self, frame_count: int) -> None:
+    def take_window(self) -> list[Frame] | None:
+        """The window of a press that has not been taken yet, or None."""
         with self._lock:
-            self._capture = []
-            self._capture_target = frame_count
+            window, self._window = self._window, None
+            return window
 
-    def captured_count(self) -> int:
-        with self._lock:
-            return len(self._capture or ())
-
-    def end_capture(self) -> list[np.ndarray]:
-        """Stop collecting and return what was collected."""
-        with self._lock:
-            frames, self._capture = self._capture or [], None
-            return frames
+    def _reset_detector(self) -> None:
+        if self.detector is not None:
+            self.detector.reset()
 
     def _run(self) -> None:
         connection: serial.Serial | None = None
@@ -90,6 +93,7 @@ class SensorReader:
                         self._stop.wait(1.0)
                         continue
                     self.status = f"已連線 {port}"
+                    self._reset_detector()
 
                 try:
                     packet = read_one_packet(connection, profile, deadline=time.monotonic() + profile.timeout)
@@ -100,14 +104,16 @@ class SensorReader:
                     self._stop.wait(0.5)
                     continue
                 if packet is None:
+                    self._reset_detector()  # frames are missing
                     continue
 
                 frame = packet_to_grid(packet, profile)
+                window = self.detector.feed(frame) if self.detector is not None else None
                 with self._lock:
                     self._latest = frame
                     self._frame_number += 1
-                    if self._capture is not None and len(self._capture) < self._capture_target:
-                        self._capture.append(frame)
+                    if window is not None:
+                        self._window = window
         finally:
             if connection is not None:
                 connection.close()
@@ -160,20 +166,18 @@ class IdentifyApp(tk.Tk):
         self.port_var = tk.StringVar(value=HEATMAP_PROFILE.port)
         self.connection_var = tk.StringVar()
         self.status_var = tk.StringVar(value="正在載入 CNN 模型…")
-        self.progress_var = tk.DoubleVar(value=0.0)
         self.result_var = tk.StringVar(value="—")
         self.detail_var = tk.StringVar()
         self.threshold_var = tk.DoubleVar(value=DEFAULT_THRESHOLD)
         self.threshold_text_var = tk.StringVar(value=f"{DEFAULT_THRESHOLD:.2f}")
 
         self._identifier: CNNIdentifier | None = None
-        self._capture_started: float | None = None
         # The last scored press, so moving the threshold re-decides it.
         self._last_similarities: tuple[tuple[str, float], ...] = ()
         self._drawn_frame_number = 0
         # Written by background threads, read and cleared by _tick().
         self._loaded: CNNIdentifier | Exception | None = None
-        self._scored: IdentificationResult | Exception | None = None
+        self._scored: tuple[tuple[str, float], ...] | Exception | None = None
 
         self._build_layout()
         self._reader = SensorReader(HEATMAP_PROFILE)
@@ -204,30 +208,24 @@ class IdentifyApp(tk.Tk):
         panel.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 16))
         panel.columnconfigure(1, weight=1)
 
-        self.identify_button = ttk.Button(panel, text="開始辨識", state="disabled", command=self._start_identification)
-        self.identify_button.grid(row=0, column=0, sticky="w")
-        ttk.Label(panel, textvariable=self.status_var, wraplength=280).grid(
-            row=0, column=1, columnspan=2, sticky="w", padx=(12, 0),
+        ttk.Label(panel, textvariable=self.status_var, font=("Microsoft JhengHei UI", 14), wraplength=400).grid(
+            row=0, column=0, columnspan=3, sticky="w",
         )
-        ttk.Progressbar(panel, variable=self.progress_var, maximum=1.0).grid(
-            row=1, column=0, columnspan=3, sticky="ew", pady=(12, 0),
-        )
-
         self.result_label = ttk.Label(panel, textvariable=self.result_var, font=("Microsoft JhengHei UI", 32, "bold"))
-        self.result_label.grid(row=2, column=0, columnspan=3, sticky="w", pady=(16, 0))
-        ttk.Label(panel, textvariable=self.detail_var, wraplength=400).grid(row=3, column=0, columnspan=3, sticky="w")
+        self.result_label.grid(row=1, column=0, columnspan=3, sticky="w", pady=(16, 0))
+        ttk.Label(panel, textvariable=self.detail_var, wraplength=400).grid(row=2, column=0, columnspan=3, sticky="w")
 
-        ttk.Label(panel, text="門檻").grid(row=4, column=0, sticky="w", pady=(20, 0))
+        ttk.Label(panel, text="門檻").grid(row=3, column=0, sticky="w", pady=(20, 0))
         ttk.Scale(
             panel, from_=0.5, to=1.0, variable=self.threshold_var, command=self._on_threshold_changed,
-        ).grid(row=4, column=1, sticky="ew", padx=(12, 8), pady=(20, 0))
-        ttk.Label(panel, textvariable=self.threshold_text_var, width=5).grid(row=4, column=2, sticky="e", pady=(20, 0))
+        ).grid(row=3, column=1, sticky="ew", padx=(12, 8), pady=(20, 0))
+        ttk.Label(panel, textvariable=self.threshold_text_var, width=5).grid(row=3, column=2, sticky="e", pady=(20, 0))
         ttk.Label(
             panel,
             text="門檻越高越嚴格：陌生人越難通過，但本人也越常被判為「不認識」。",
             foreground="#6b6b6b",
             wraplength=400,
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         self._heatmap = Heatmap(self, HEATMAP_PROFILE)
         self._heatmap.grid(row=1, column=1, sticky="nsew", padx=(0, 16), pady=(0, 16))
@@ -247,9 +245,9 @@ class IdentifyApp(tk.Tk):
         except Exception as exc:  # shown in the window
             self._loaded = exc
 
-    def _score(self, identifier: CNNIdentifier, frames: list[np.ndarray]) -> None:
+    def _score(self, identifier: CNNIdentifier, window: list[Frame]) -> None:
         try:
-            self._scored = identifier.identify(frames)
+            self._scored = identifier.rank(window)
         except Exception as exc:  # shown in the window
             self._scored = exc
 
@@ -270,63 +268,32 @@ class IdentifyApp(tk.Tk):
                 self.status_var.set(f"CNN 載入失敗 · {loaded}")
             else:
                 self._identifier = loaded
-                self.status_var.set(f"模型已載入（{len(loaded.labels)} 人）。按「開始辨識」後按壓感測器。")
-                self.identify_button.configure(state="normal")
+                self._reader.detector = PressDetector(loaded.onset_config)
 
-        if self._capture_started is not None:
-            self._check_capture()
+        if self._identifier is not None:
+            if self._reader.detector is not None:
+                self.status_var.set(PHASE_TEXT[self._reader.detector.phase])
+            window = self._reader.take_window()
+            if window is not None:
+                threading.Thread(target=self._score, args=(self._identifier, window), daemon=True).start()
 
         if self._scored is not None:
             scored, self._scored = self._scored, None
             if isinstance(scored, Exception):
-                scored = IdentificationResult("retry", None, (), f"辨識發生錯誤：{scored}")
-            self._finish(scored)
+                self._last_similarities = ()
+                self.result_var.set("—")
+                self.detail_var.set(f"辨識發生錯誤：{scored}")
+            else:
+                self._last_similarities = scored
+                self._show(decide(scored, self._threshold()))
 
         self.after(TICK_MS, self._tick)
 
-    def _start_identification(self) -> None:
-        if self._identifier is None:
-            return
-        self.identify_button.configure(state="disabled")
-        self.status_var.set("收集中，請按壓感測器…")
-        self.progress_var.set(0.0)
-        self._last_similarities = ()
-        self.result_var.set("—")
-        self.result_label.configure(foreground="")
-        self.detail_var.set("")
-        self._capture_started = time.monotonic()
-        self._reader.start_capture(self._identifier.recording_frames)
-
-    def _check_capture(self) -> None:
-        assert self._identifier is not None and self._capture_started is not None
-        target = self._identifier.recording_frames
-        count = self._reader.captured_count()
-        self.progress_var.set(count / target)
-        if count >= target:
-            self._capture_started = None
-            self.status_var.set("CNN 判定中…")
-            frames = self._reader.end_capture()
-            threading.Thread(target=self._score, args=(self._identifier, frames), daemon=True).start()
-        elif time.monotonic() - self._capture_started > CAPTURE_TIMEOUT_SECONDS:
-            self._capture_started = None
-            self._reader.end_capture()
-            self._finish(IdentificationResult(
-                "retry", None, (), f"{CAPTURE_TIMEOUT_SECONDS:.0f} 秒內只收到 {count}/{target} 個影格，請檢查感測器連線。",
-            ))
-
-    def _finish(self, result: IdentificationResult) -> None:
-        self._last_similarities = result.similarities
-        if result.similarities:
-            result = decide(result.similarities, self._threshold())
-        self._show(result)
-        self.status_var.set("完成。拖動門檻可重新判定這次按壓。" if result.similarities else "請再試一次。")
-        self.identify_button.configure(state="normal")
-
     def _show(self, result: IdentificationResult) -> None:
-        self.result_var.set({"identified": result.name, "unknown": "不認識", "retry": "請重測"}[result.outcome])
+        self.result_var.set(result.name or "不認識")
         self.result_label.configure(foreground=RESULT_COLORS[result.outcome])
         ranking = " · ".join(f"{name} {score:.3f}" for name, score in result.similarities[:3])
-        self.detail_var.set(f"{result.detail}\n相似度前三：{ranking}" if ranking else result.detail)
+        self.detail_var.set(f"{result.detail}\n相似度前三：{ranking}")
 
     def _threshold(self) -> float:
         return round(self.threshold_var.get(), 2)

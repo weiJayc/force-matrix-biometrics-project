@@ -167,13 +167,9 @@ class IdentifyApp(tk.Tk):
         self.connection_var = tk.StringVar()
         self.status_var = tk.StringVar(value="正在載入 CNN 模型…")
         self.result_var = tk.StringVar(value="—")
-        self.detail_var = tk.StringVar()
-        self.threshold_var = tk.DoubleVar(value=DEFAULT_THRESHOLD)
-        self.threshold_text_var = tk.StringVar(value=f"{DEFAULT_THRESHOLD:.2f}")
+        self.error_var = tk.StringVar()
 
         self._identifier: CNNIdentifier | None = None
-        # The last scored press, so moving the threshold re-decides it.
-        self._last_similarities: tuple[tuple[str, float], ...] = ()
         self._drawn_frame_number = 0
         # Written by background threads, read and cleared by _tick().
         self._loaded: CNNIdentifier | Exception | None = None
@@ -206,26 +202,17 @@ class IdentifyApp(tk.Tk):
 
         panel = ttk.LabelFrame(self, text="CNN 即時辨識", padding=16)
         panel.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 16))
-        panel.columnconfigure(1, weight=1)
+        panel.columnconfigure(0, weight=1)
 
         ttk.Label(panel, textvariable=self.status_var, font=("Microsoft JhengHei UI", 14), wraplength=400).grid(
-            row=0, column=0, columnspan=3, sticky="w",
+            row=0, column=0, sticky="w",
         )
         self.result_label = ttk.Label(panel, textvariable=self.result_var, font=("Microsoft JhengHei UI", 32, "bold"))
-        self.result_label.grid(row=1, column=0, columnspan=3, sticky="w", pady=(16, 0))
-        ttk.Label(panel, textvariable=self.detail_var, wraplength=400).grid(row=2, column=0, columnspan=3, sticky="w")
-
-        ttk.Label(panel, text="門檻").grid(row=3, column=0, sticky="w", pady=(20, 0))
-        ttk.Scale(
-            panel, from_=0.5, to=1.0, variable=self.threshold_var, command=self._on_threshold_changed,
-        ).grid(row=3, column=1, sticky="ew", padx=(12, 8), pady=(20, 0))
-        ttk.Label(panel, textvariable=self.threshold_text_var, width=5).grid(row=3, column=2, sticky="e", pady=(20, 0))
-        ttk.Label(
-            panel,
-            text="門檻越高越嚴格：陌生人越難通過，但本人也越常被判為「不認識」。",
-            foreground="#6b6b6b",
-            wraplength=400,
-        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.result_label.grid(row=1, column=0, sticky="w", pady=(16, 0))
+        # Empty unless scoring a press failed.
+        ttk.Label(panel, textvariable=self.error_var, foreground=RESULT_COLORS["unknown"], wraplength=400).grid(
+            row=2, column=0, sticky="w",
+        )
 
         self._heatmap = Heatmap(self, HEATMAP_PROFILE)
         self._heatmap.grid(row=1, column=1, sticky="nsew", padx=(0, 16), pady=(0, 16))
@@ -280,28 +267,17 @@ class IdentifyApp(tk.Tk):
         if self._scored is not None:
             scored, self._scored = self._scored, None
             if isinstance(scored, Exception):
-                self._last_similarities = ()
                 self.result_var.set("—")
-                self.detail_var.set(f"辨識發生錯誤：{scored}")
+                self.error_var.set(f"辨識發生錯誤：{scored}")
             else:
-                self._last_similarities = scored
-                self._show(decide(scored, self._threshold()))
+                self._show(decide(scored, DEFAULT_THRESHOLD))
 
         self.after(TICK_MS, self._tick)
 
     def _show(self, result: IdentificationResult) -> None:
         self.result_var.set(result.name or "不認識")
         self.result_label.configure(foreground=RESULT_COLORS[result.outcome])
-        ranking = " · ".join(f"{name} {score:.3f}" for name, score in result.similarities[:3])
-        self.detail_var.set(f"{result.detail}\n相似度前三：{ranking}")
-
-    def _threshold(self) -> float:
-        return round(self.threshold_var.get(), 2)
-
-    def _on_threshold_changed(self, _value: str) -> None:
-        self.threshold_text_var.set(f"{self._threshold():.2f}")
-        if self._last_similarities:
-            self._show(decide(self._last_similarities, self._threshold()))
+        self.error_var.set("")
 
     def _on_close(self) -> None:
         self._reader.stop()

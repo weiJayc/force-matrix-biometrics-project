@@ -8,7 +8,7 @@ Identifies people by the way they press on a 4×4 pressure sensor. A desktop app
 - **Labeled recording**: records a fixed number of frames per press and saves them as a CSV under `dataset/<label>/`.
 - **Playback**: replays any saved recording on the same heatmap.
 - **CNN classifier**: trains and evaluates a 3D CNN on the recordings.
-- **Live CNN identification**: names who pressed the sensor, or answers "unknown", with an adjustable threshold.
+- **Live CNN identification**: names who pressed the sensor, or answers "unknown".
 - **Baselines**: KNN and random-forest classifiers on the same data.
 - **Standalone app**: packages the desktop app as a Windows `.exe`.
 
@@ -60,7 +60,8 @@ pip install -r requirements-cnn.txt   # adds PyTorch for the CNN
 ├── AI/                          # KNN and random-forest baselines; authentication/ experiments
 ├── dataset/                     # recordings: <label>/<timestamp>.csv
 ├── models/                      # trained CNN models, one folder per experiment
-├── experiments/                 # output of compare_methods.py, compare_practice.py and evaluate_open_set.py
+├── experiments/                 # output of the comparison and open-set scripts; ignored by git
+├── docs/                        # experiment-findings.md: summary of the CNN experiment results
 ├── requirements.txt             # desktop app dependencies
 └── requirements-cnn.txt         # adds PyTorch for the CNN
 ```
@@ -90,8 +91,7 @@ To train the CNN on a new person, the label must exactly match a name in `DEFAUL
 1. Install `requirements-cnn.txt`, close the recording app (only one program can open the sensor's port at a time) and run `python identify_app.py`.
 2. Select the sensor port and keep off the sensor while the model loads and the app shows **準備中**.
 3. When the app shows **請按壓感測器**, press the sensor. There is no start button: every press is detected and scored on its own. Release the sensor before the next press.
-4. The result is a name or **不認識**. Below it are the three most similar people and their similarity.
-5. Drag the **門檻** slider to make the decision stricter or looser. Moving it re-decides the last press without pressing again.
+4. The result is a name in green or **不認識** in red. If scoring a press fails, the error appears in red below it.
 
 How a press is scored:
 
@@ -101,14 +101,14 @@ How a press is scored:
 - The app computes the cosine similarity to each person's centroid. The press gets the most similar person's name when that similarity reaches the threshold.
 - This is the centroid scorer of `evaluate_open_set.py`, which rejected strangers better than softmax probability.
 
-The model is `models/cnn2400_onset_time_epoch250_lr2e-4`, trained with the learning rate of the open-set experiments that the threshold comes from. Its centroids are in `centroids.json` next to it, built from every recording of each enrolled person. Rebuild them after you add recordings or change the model:
+The model is `models/cnn2550_onset_time_epoch250_lr2e-4`. It was trained on the 2,550 person recordings up to 2026-12-04 with the time split, and with the learning rate of the open-set experiments that the threshold comes from. Its centroids are in `centroids.json` next to it, built from every recording of each enrolled person on all six recording days. Rebuild them after you add recordings or change the model:
 
 ```powershell
 python build_centroids.py                                   # default model, dataset/
 python build_centroids.py --model-dir models\<name> --dataset-root D:\path\to\dataset
 ```
 
-The default threshold is 0.85. In the day-split open-set experiments (a stranger left out, a day held out), a threshold near 0.85 let about 10% of strangers' single presses in and named about 43% of enrolled people's presses correctly. Higher thresholds keep more strangers out and reject more enrolled people. These figures come from offline recordings; live accuracy still needs to be measured.
+The threshold is fixed at 0.85, and the app has no control for it. To change it, edit `DEFAULT_THRESHOLD` in `force_matrix_biometrics/identification.py`. In the day-split open-set experiments (a stranger left out, a day held out, on the 2,400 recordings up to 2026-11-25), a threshold near 0.85 let about 10% of strangers' single presses in and named about 43% of enrolled people's presses correctly. Higher thresholds keep more strangers out and reject more enrolled people. These figures come from offline recordings; live accuracy still needs to be measured.
 
 ### View recording curves
 
@@ -155,7 +155,18 @@ python train_cnn.py --preprocess onset --output-dir models/cnn_onset   # train o
 python check_cnn_predictions.py --model-dir models/cnn_time --verbose  # re-check predictions one recording at a time
 ```
 
-`models/` already holds the team's trained models. Each folder is named after its settings. For example, `cnn_random_epoch400_lr3e-4` used the random split, 400 epochs and a learning rate of 3e-4. Folders starting with `cnn2000_` were trained on the 2,150 recordings made up to 2026-10-30, and the other `cnn_` folders on the 900 recordings from 2026-09-30. None of them saw the 2026-11-25 session. To re-check an existing model with `check_cnn_predictions.py`, point `--dataset-root` at a copy of `dataset/` that holds only the recordings it was trained on.
+The results of these experiments are summarized in `docs/experiment-findings.md`. They were run on the 2,400 recordings up to 2026-11-25. Their raw output in `experiments/` is ignored by git, so it exists only on the machine that ran them.
+
+`models/` already holds the team's trained models. Each folder is named after its settings. For example, `cnn_random_epoch400_lr3e-4` used the random split, 400 epochs and a learning rate of 3e-4, and `onset` in the name means `--preprocess onset`. The number after `cnn` tells which data the model was trained on:
+
+| Prefix | Recordings | Recorded up to | Classes |
+|---|---|---|---|
+| `cnn_` | 900 | 2026-09-30 | 9, including `background` |
+| `cnn2000_` | 2,150 | 2026-10-30 | 9, including `background` |
+| `cnn2400_` | 2,400 | 2026-11-25 | 8 |
+| `cnn2550_` | 2,550 | 2026-12-04 | 8 |
+
+To re-check an existing model with `check_cnn_predictions.py`, point `--dataset-root` at a copy of `dataset/` that holds only the recordings it was trained on.
 
 ### `train_cnn.py`
 
@@ -211,7 +222,7 @@ Every recording starts at a static sensor baseline that follows the recording se
 | `--onset-threshold` | `60` | Rise of the 16-cell total above the baseline that counts as a press, in raw / 256 units. |
 | `--baseline-jitter` | `0.1` | Training only: range of the random baseline scale. `0` turns it off. |
 
-The other settings (5 baseline frames, 3 skipped frames, 5 tail frames, the tolerance of 30) are in `OnsetConfig` in `force_matrix_biometrics/cnn.py`. With the defaults on the current dataset, the trigger fires on all 2,400 person recordings. 287 of them are early onsets, and 35 of those use the fallback baseline. A 28-frame window holds the whole press in about 99% of recordings.
+The other settings (5 baseline frames, 3 skipped frames, 5 tail frames, the tolerance of 30) are in `OnsetConfig` in `force_matrix_biometrics/cnn.py`. With the defaults on the current dataset, the trigger fires on all 2,550 person recordings. 289 of them are early onsets, and 35 of those use the fallback baseline. A 28-frame window holds the whole press in about 99% of recordings.
 
 ```powershell
 python train_cnn.py --preprocess onset --output-dir models/cnn_onset_w20 --window-frames 20
@@ -281,7 +292,7 @@ Answers one question: does the onset preprocessing recognize people better than 
 - **Held-out day (main comparison).** Each recording day is held out once (`--split-strategy day`), so every recording is validated by a model that never saw its day. This is the closest to a door handle meeting a new day.
 - **Random split (supporting check).** The same runs on a random split, where validation shares sessions with training. The drop from the random split to the held-out day shows how much a method relies on session cues such as the sensor baseline. Compare each method's drop, not random-split scores across methods.
 
-Each combination runs once per seed, because a single run can move by several points. With the defaults that is 2 methods × (4 days + random split) × 3 seeds = 30 runs, about 25 minutes on a laptop GPU with 3 at a time.
+Each combination runs once per seed, because a single run can move by several points. With the defaults on the current dataset that is 2 methods × (6 days + random split) × 3 seeds = 42 runs. The 30 runs on the four days up to 2026-11-25 took about 25 minutes on a laptop GPU with 3 at a time.
 
 | Argument | Default | Description |
 |---|---|---|
@@ -304,7 +315,7 @@ The output folder gets:
 - `comparison.png`: held-out-day accuracy per day for both methods, and each method's drop.
 
 ```powershell
-python compare_methods.py --dry-run          # list the 30 runs, train nothing
+python compare_methods.py --dry-run          # list the runs, train nothing
 python compare_methods.py                    # train missing runs, then write the summary
 python compare_methods.py --summarize-only   # rewrite the summary from finished runs
 ```
@@ -318,7 +329,7 @@ Tests whether leaving practice presses out of training helps on a new day. It tr
 
 It compares both with the baseline onset runs of `compare_methods.py`, which are reused rather than retrained. If practice-skipped beats the control, the gain comes from removing the practice presses, not just from having less data.
 
-Every person's first day is 2026-09-30. So when that day is held out, the practice presses are validation data, training is the same as the baseline, and that day is not trained. With the defaults that is 2 variants × 3 days × 3 seeds = 18 runs.
+Every person's first day is 2026-09-30. So when that day is held out, the practice presses are validation data, training is the same as the baseline, and that day is not trained. With the defaults on the current dataset that is 2 variants × 5 days × 3 seeds = 30 runs.
 
 The script writes `summary.md` and `practice_comparison.png` to `experiments/practice_comparison`. `summary.md` has accuracy per held-out day, paired differences from the baseline, and per-person results.
 
@@ -345,7 +356,7 @@ Three scores are compared, all higher-is-more-alike:
 
 The feature vector is the 32 values before the last layer for the classifier, and the embedding for `--loss arcface`. Vectors are centered on the mean enrollment vector, then scaled to length 1.
 
-With the defaults that is 8 strangers × 4 days × 1 seed = 32 trainings, about 25 minutes on a laptop GPU with 3 at a time. Arguments are the same as `compare_methods.py`, except `--method` (one preprocessing, default `onset`), `--strangers` (default everyone) and `--seeds` (default `1`). `--loss` and the metric-learning arguments of `train_cnn.py` choose the model; give each model its own `--output-dir`. Finished trainings and scores are skipped, so running it again resumes. A finished fold trained with other settings stops the script.
+With the defaults on the current dataset that is 8 strangers × 6 days × 1 seed = 48 trainings. The 32 trainings on the four days up to 2026-11-25 took about 25 minutes on a laptop GPU with 3 at a time. Arguments are the same as `compare_methods.py`, except `--method` (one preprocessing, default `onset`), `--strangers` (default everyone) and `--seeds` (default `1`). `--loss` and the metric-learning arguments of `train_cnn.py` choose the model; give each model its own `--output-dir`. Finished trainings and scores are skipped, so running it again resumes. A finished fold trained with other settings stops the script.
 
 The output folder (default `experiments/open_set`) gets:
 
@@ -361,7 +372,7 @@ The output folder (default `experiments/open_set`) gets:
 Thresholds are chosen on each fold's own test scores, so the summary shows how separable the scores are, not the error rate a fixed threshold would give on new data.
 
 ```powershell
-python evaluate_open_set.py --dry-run                      # list the 32 folds
+python evaluate_open_set.py --dry-run                      # list the folds
 python evaluate_open_set.py                                # classifier: train, score, summarize
 python evaluate_open_set.py --strangers Andy --days 20261029 --epochs 50   # one quick fold
 # metric learning, ArcFace alone and with the cross-day loss
@@ -444,15 +455,17 @@ The 16 values are numbered row by row, and saved as `value_0` to `value_15` in t
 
 Each file is one recording, with one row per frame and the header `label,frame_index,value_0,...,value_15`. Files are saved as `dataset/<label>/<YYYYmmdd_HHMMSS_ffffff>.csv`.
 
-The current `dataset/` has 9 labels and 2,500 recordings of 50 frames each, recorded in four sessions. Each person has 300 recordings:
+The current `dataset/` has 9 labels and 2,650 recordings of 50 frames each, recorded in six sessions:
 
-| Label | 2026-09-30 | 2026-10-29 | 2026-10-30 | 2026-11-25 | Total |
-|---|---|---|---|---|---|
-| `666`, `Amber`, `Andy`, `Reyna`, `Tiffany` | 100 | 100 | 100 | – | 300 each |
-| `Apple` | 100 | 100 | – | 100 | 300 |
-| `Jay` | 100 | 50 | 100 | 50 | 300 |
-| `Joanna` | 100 | – | – | 200 | 300 |
-| `background` | 100 | – | – | – | 100 |
+| Label | 2026-09-30 | 2026-10-29 | 2026-10-30 | 2026-11-25 | 2026-12-02 | 2026-12-04 | Total |
+|---|---|---|---|---|---|---|---|
+| `Andy`, `Reyna`, `Tiffany` | 100 | 100 | 100 | – | – | – | 300 each |
+| `666` | 100 | 100 | 100 | – | 30 | 30 | 360 |
+| `Amber` | 100 | 100 | 100 | – | 30 | – | 330 |
+| `Apple` | 100 | 100 | – | 100 | – | – | 300 |
+| `Jay` | 100 | 50 | 100 | 50 | 30 | 30 | 360 |
+| `Joanna` | 100 | – | – | 200 | – | – | 300 |
+| `background` | 100 | – | – | – | – | – | 100 |
 
 `background` holds recordings with nobody touching the sensor. The CNN does not use them; the `AI/` baselines and authentication experiments do.
 

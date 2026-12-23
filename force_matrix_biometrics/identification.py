@@ -38,10 +38,12 @@ from .cnn import (
 )
 
 
-DEFAULT_MODEL_DIR = Path(__file__).resolve().parents[1] / "models" / "cnn2400_onset_time_epoch250_lr2e-4"
+DEFAULT_MODEL_DIR = Path(__file__).resolve().parents[1] / "models" / "cnn2550_onset_time_epoch250_lr2e-4"
 CENTROIDS_FILE = "centroids.json"
 # Day-split experiments (one stranger left out per fold): at 0.85 about 10% of strangers' single
 # presses were accepted, and about 43% of enrolled people's presses were named correctly.
+# identify_app uses this value. Higher is stricter: fewer strangers get through, but enrolled
+# people are more often called unknown.
 DEFAULT_THRESHOLD = 0.85
 # A press counts as released once the signal drops below this share of its peak rise (at least
 # onset_threshold). Relative to the press, because the resting level itself moves between presses.
@@ -59,7 +61,6 @@ class IdentificationResult:
     name: str | None
     # (person, cosine similarity), most similar first.
     similarities: tuple[tuple[str, float], ...]
-    detail: str
 
 
 def decide(similarities: Sequence[tuple[str, float]], threshold: float) -> IdentificationResult:
@@ -67,10 +68,8 @@ def decide(similarities: Sequence[tuple[str, float]], threshold: float) -> Ident
     best_name, best_score = similarities[0]
     ranked = tuple(similarities)
     if best_score >= threshold:
-        return IdentificationResult("identified", best_name, ranked, f"相似度 {best_score:.3f} ≥ 門檻 {threshold:.2f}")
-    return IdentificationResult(
-        "unknown", None, ranked, f"最像 {best_name}，相似度 {best_score:.3f} < 門檻 {threshold:.2f}"
-    )
+        return IdentificationResult("identified", best_name, ranked)
+    return IdentificationResult("unknown", None, ranked)
 
 
 class PressDetector:
